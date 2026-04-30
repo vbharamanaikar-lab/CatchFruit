@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
   <title>Catch the Falling Fruits! 🍎</title>
   <link href="https://fonts.googleapis.com/css2?family=Fredoka+One&display=swap" rel="stylesheet">
+
+  <!-- PWA -->
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#5BB8F5">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Fruit Catcher">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #5BB8F5; overflow: hidden; touch-action: none; }
@@ -359,7 +367,9 @@ function drawTitle() {
   ctx.fillText('Catch the good fruits • Dodge the rotten ones!', canvas.width/2, cy + 268);
 
   ctx.fillStyle = '#888'; ctx.font = '17px "Fredoka One", cursive';
-  ctx.fillText('← → Arrow Keys  or  A / D  •  Tap buttons on mobile', canvas.width/2, cy + 310);
+  const hint = isTouchDevice ? 'Slide your finger to move the basket!'
+                             : '← → Arrow Keys  or  A / D  to move';
+  ctx.fillText(hint, canvas.width/2, cy + 310);
 
   const pb = playBtnRect();
   btn3d(pb.x, pb.y, pb.w, pb.h, 36, '#FF6B35', '▶  PLAY!');
@@ -535,6 +545,11 @@ function loop() {
 // ── Go! ───────────────────────────────────────────────────────────────────────
 resetBasket();
 loop();
+
+// ── PWA: register service worker for offline play ─────────────────────────────
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js'));
+}
 </script>
 </body>
 </html>
