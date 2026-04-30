@@ -25,6 +25,11 @@
       transition: transform .08s, background .08s;
     }
     .btn:active { transform: scale(.9); background: rgba(255,220,100,0.85); }
+
+    /* Hide tap buttons on true touch screens — sliding replaces them */
+    @media (hover: none) and (pointer: coarse) {
+      #controls { display: none; }
+    }
   </style>
 </head>
 <body>
@@ -411,20 +416,30 @@ canvas.addEventListener('pointerdown', e => {
   }
 });
 
-// Mobile L/R touch buttons
-function setupBtn(id, prop) {
-  const el = document.getElementById(id);
-  const on  = e => { e.preventDefault(); basket[prop] = true;  };
-  const off = e => { e.preventDefault(); basket[prop] = false; };
-  el.addEventListener('touchstart',  on,  { passive: false });
-  el.addEventListener('touchend',    off, { passive: false });
-  el.addEventListener('touchcancel', off, { passive: false });
-  el.addEventListener('mousedown',   on);
-  el.addEventListener('mouseup',     off);
-  el.addEventListener('mouseleave',  off);
+// Mobile: slide finger to move basket; desktop: keep the ◀ ▶ buttons
+const isTouchDevice = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+
+if (isTouchDevice) {
+  // Slide control — basket centre tracks the finger's X position
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const tx = (e.touches[0].clientX - rect.left) * canvas.width / rect.width;
+    basket.x = Math.max(0, Math.min(canvas.width - basket.w, tx - basket.w / 2));
+  }, { passive: false });
+} else {
+  // Desktop: wire up the ◀ ▶ buttons
+  function setupBtn(id, prop) {
+    const el = document.getElementById(id);
+    const on  = e => { e.preventDefault(); basket[prop] = true;  };
+    const off = e => { e.preventDefault(); basket[prop] = false; };
+    el.addEventListener('mousedown',  on);
+    el.addEventListener('mouseup',    off);
+    el.addEventListener('mouseleave', off);
+  }
+  setupBtn('bL', 'left');
+  setupBtn('bR', 'right');
 }
-setupBtn('bL', 'left');
-setupBtn('bR', 'right');
 
 // ── Game logic ───────────────────────────────────────────────────────────────
 function beginGame() {
