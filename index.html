@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Catch the Falling Fruits! 🍎</title>
+  <link href="https://fonts.googleapis.com/css2?family=Fredoka+One&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #5BB8F5; overflow: hidden; touch-action: none; }
+    canvas { display: block; }
+
+    /* Mobile left/right buttons */
+    #controls {
+      position: fixed; bottom: 24px; left: 0; right: 0;
+      display: flex; justify-content: space-between;
+      padding: 0 32px; pointer-events: none; z-index: 10;
+    }
+    .btn {
+      width: 88px; height: 88px; border-radius: 50%;
+      background: rgba(255,255,255,0.78); border: 4px solid #fff;
+      font-size: 34px; display: flex; align-items: center; justify-content: center;
+      cursor: pointer; user-select: none; -webkit-user-select: none;
+      pointer-events: all; box-shadow: 0 5px 18px rgba(0,0,0,0.22);
+      transition: transform .08s, background .08s;
+    }
+    .btn:active { transform: scale(.9); background: rgba(255,220,100,0.85); }
+  </style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="controls">
+  <div class="btn" id="bL">◀</div>
+  <div class="btn" id="bR">▶</div>
+</div>
+
+<script>
+// ── Canvas ───────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', () => { resize(); basket.y = canvas.height - basket.h - 20; });
+
+// ── Rounded-rect helper (no ctx.roundRect dependency) ────────────────────────
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);       ctx.quadraticCurveTo(x + w, y,     x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);   ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);       ctx.quadraticCurveTo(x,     y + h, x,     y + h - r);
+  ctx.lineTo(x, y + r);           ctx.quadraticCurveTo(x,     y,     x + r, y);
+  ctx.closePath();
+}
+
+// ── Audio (Web Audio API — zero external files) ──────────────────────────────
+let AC = null;
+function getAC() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+
+// Single oscillator note scheduled relative to AC.currentTime
+function note(freq, type, startT, dur, vol) {
+  const a = getAC();
+  const o = a.createOscillator(), g = a.createGain();
+  o.connect(g); g.connect(a.destination);
+  o.type = type;
+  o.frequency.setValueAtTime(freq, a.currentTime + startT);
+  g.gain.setValueAtTime(vol, a.currentTime + startT);
+  g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + startT + dur);
+  o.start(a.currentTime + startT);
+  o.stop(a.currentTime + startT + dur + 0.01);
+}
+
+// Happy two-note chime when fruit is caught
+function soundCatch() {
+  note(659, 'sine', 0,    0.22, 0.35);
+  note(880, 'sine', 0.12, 0.22, 0.28);
+}
+
+// Descending boing when a life is lost
+function soundBoing() {
+  const a = getAC();
+  const o = a.createOscillator(), g = a.createGain();
+  o.connect(g); g.connect(a.destination);
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(360, a.currentTime);
+  o.frequency.exponentialRampToValueAtTime(85, a.currentTime + 0.46);
+  g.gain.setValueAtTime(0.38, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.5);
+  o.start(); o.stop(a.currentTime + 0.52);
+}
+
+// Ascending fanfare for high scores
+function soundWin() {
+  [523,659,784,659,784,1046].forEach((f,i) => note(f,'triangle',i*0.16,0.22,0.22));
+}
+
+// Background melody (C-major pentatonic feel) for start/end screens
+const MELODY    = [523,659,784,880,784,659,523,659,784,1046,880,784];
+let melStep = 0, melTimer = null, audioReady = false;
+
+function playMelStep() {
+  note(MELODY[melStep % MELODY.length], 'triangle', 0, 0.26, 0.13);
+  melStep++;
+}
+function startMel() { if (!melTimer) melTimer = setInterval(playMelStep, 340); }
+function stopMel()  { clearInterval(melTimer); melTimer = null; }
+
+// ── Game state ───────────────────────────────────────────────────────────────
+const S = { TITLE:0, PLAY:1, OVER:2 };
+let state = S.TITLE, score = 0, lives = 3, frame = 0, shakeLeft = 0;
+
+// ── Basket ───────────────────────────────────────────────────────────────────
+const basket = { x:0, y:0, w:114, h:56, spd:8, left:false, right:false };
+
+function resetBasket() {
+  basket.x = canvas.width  / 2 - basket.w / 2;
+  basket.y = canvas.height - basket.h - 20;
+}
+
+function drawBasket() {
+  const { x, y, w, h } = basket;
+
+  // Drop shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.13)';
+  ctx.beginPath();
+  ctx.ellipse(x + w/2, y + h + 9, w*0.47, 8, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Wicker body (trapezoid)
+  ctx.fillStyle = '#9B4516';
+  ctx.beginPath();
+  ctx.moveTo(x + 10, y); ctx.lineTo(x + w - 10, y);
+  ctx.lineTo(x + w,  y + h); ctx.lineTo(x, y + h);
+  ctx.closePath(); ctx.fill();
+
+  // Horizontal weave stripes
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)'; ctx.lineWidth = 1.5;
+  [0.28, 0.54, 0.78].forEach(t => {
+    const ly = y + h * t, spread = t * 12;
+    ctx.beginPath();
+    ctx.moveTo(x - spread * 0.25, ly);
+    ctx.lineTo(x + w + spread * 0.25, ly);
+    ctx.stroke();
+  });
+
+  // Diagonal weave lines
+  [0.2, 0.4, 0.6, 0.8].forEach(t => {
+    ctx.beginPath();
+    ctx.moveTo(x + 10 + (w - 20) * t, y);
+    ctx.lineTo(x + w * t, y + h);
+    ctx.stroke();
+  });
+
+  // Rim
+  ctx.fillStyle = '#C87941';
+  rrect(x - 6, y - 12, w + 12, 16, 8); ctx.fill();
+  // Rim shine
+  ctx.fillStyle = 'rgba(255,225,155,0.38)';
+  rrect(x - 3, y - 10, w + 6, 7, 6); ctx.fill();
+}
+
+// ── Fruits ───────────────────────────────────────────────────────────────────
+const EMOJIS = ['🍎','🍌','🍊'];
+let fruits = [], spawnCD = 55;
+
+function spawnInterval() { return Math.max(30, 85 - Math.floor(score / 5) * 8); }
+function fallSpeed()     { return 2.3 + Math.floor(score / 10) * 0.65 + Math.random() * 0.7; }
+
+function spawnFruit() {
+  const sz     = 34 + Math.random() * 10;
+  const rotten = Math.random() < 0.27;
+  fruits.push({
+    emoji : EMOJIS[Math.floor(Math.random() * 3)],
+    x     : sz + Math.random() * (canvas.width - sz * 2),
+    y     : -sz, sz,
+    spd   : fallSpeed(),
+    rotten,
+    angle : 0,
+    spin  : (Math.random() - 0.5) * 0.055,
+    phase : Math.random() * Math.PI * 2,
+  });
+}
+
+function drawFruits() {
+  fruits.forEach(f => {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.rotate(f.angle);
+
+    // Rotten fruits look dark and gross
+    if (f.rotten) ctx.filter = 'brightness(42%) saturate(8%) sepia(90%)';
+    ctx.font = `${f.sz * 1.65}px serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(f.emoji, 0, 0);
+    ctx.filter = 'none';
+
+    // Skull badge on rotten fruits so kids know to dodge them
+    if (f.rotten) {
+      ctx.font = `${f.sz * 0.62}px serif`;
+      ctx.fillText('💀', f.sz * 0.52, -f.sz * 0.52);
+    }
+    ctx.restore();
+  });
+}
+
+// ── Particles ────────────────────────────────────────────────────────────────
+let parts = [];
+const COLS = ['#FFD700','#FF69B4','#00E5FF','#FF6B35','#A8FF3E','#FF1493'];
+
+function burst(x, y) {
+  for (let i = 0; i < 22; i++) {
+    const ang = (Math.PI * 2 / 22) * i + (Math.random() - .5) * .4;
+    const spd = 3 + Math.random() * 5.5;
+    parts.push({
+      x, y,
+      vx  : Math.cos(ang) * spd,
+      vy  : Math.sin(ang) * spd - 1.5,
+      r   : 5 + Math.random() * 7,
+      col : COLS[Math.floor(Math.random() * COLS.length)],
+      a   : 1,
+      dec : 0.021 + Math.random() * 0.013,
+      star: Math.random() < .55,
+    });
+  }
+}
+
+function drawStar5(cx, cy, r) {
+  ctx.beginPath();
+  for (let k = 0; k < 5; k++) {
+    const a = (k * Math.PI * 2) / 5 - Math.PI / 2, b = a + Math.PI / 5;
+    k === 0 ? ctx.moveTo(cx + Math.cos(a)*r, cy + Math.sin(a)*r)
+            : ctx.lineTo(cx + Math.cos(a)*r, cy + Math.sin(a)*r);
+    ctx.lineTo(cx + Math.cos(b)*r*0.4, cy + Math.sin(b)*r*0.4);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+function updateDrawParts() {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.2; p.a -= p.dec;
+    if (p.a <= 0) { parts.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.a);
+    ctx.fillStyle = p.col;
+    if (p.star) drawStar5(p.x, p.y, p.r);
+    else { ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 0.6, 0, Math.PI*2); ctx.fill(); }
+    ctx.restore();
+  }
+}
+
+// ── Clouds ───────────────────────────────────────────────────────────────────
+const clouds = Array.from({length: 7}, () => ({
+  x   : Math.random() * window.innerWidth,
+  y   : 25 + Math.random() * 130,
+  sc  : 0.5 + Math.random() * 0.9,
+  spd : 0.12 + Math.random() * 0.28,
+  alp : 0.65 + Math.random() * 0.3,
+}));
+
+function updateDrawClouds() {
+  clouds.forEach(c => {
+    c.x += c.spd;
+    if (c.x - 130 * c.sc > canvas.width) c.x = -130 * c.sc;
+    ctx.save();
+    ctx.globalAlpha = c.alp; ctx.fillStyle = '#fff';
+    ctx.translate(c.x, c.y); ctx.scale(c.sc, c.sc);
+    [[0,0,36],[40,-14,30],[74,-4,36],[40,13,28]].forEach(([cx,cy,r]) => {
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+    });
+    ctx.restore();
+  });
+}
+
+// ── Background ───────────────────────────────────────────────────────────────
+function drawBG() {
+  const g = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  g.addColorStop(0,    '#5BB8F5');
+  g.addColorStop(0.75, '#A8D8F0');
+  g.addColorStop(1,    '#C5EAA0');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#5A9E35';
+  ctx.fillRect(0, canvas.height - 22, canvas.width, 22);
+  ctx.fillStyle = '#72BC45';
+  ctx.fillRect(0, canvas.height - 26, canvas.width, 5);
+}
+
+// ── HUD ──────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  ctx.textBaseline = 'top';
+  // Score with drop shadow
+  ctx.font = '34px "Fredoka One", cursive';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillText(`⭐ ${score}`, 22, 22);
+  ctx.fillStyle = '#fff';             ctx.fillText(`⭐ ${score}`, 20, 20);
+  // Lives
+  ctx.textAlign = 'right';
+  ctx.font = '28px serif';
+  ctx.fillText('❤️'.repeat(lives) + '🖤'.repeat(3 - lives), canvas.width - 16, 20);
+}
+
+// ── 3-D style button helper ───────────────────────────────────────────────────
+function btn3d(x, y, w, h, r, col, label) {
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  rrect(x + 3, y + 6, w, h, r); ctx.fill();
+  ctx.fillStyle = col;
+  rrect(x, y, w, h, r); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.26)';
+  rrect(x + 5, y + 5, w - 10, h / 2 - 4, r - 2); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = '34px "Fredoka One", cursive';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
+}
+
+// ── Title screen ─────────────────────────────────────────────────────────────
+function playBtnRect() {
+  return { x: canvas.width/2 - 125, y: canvas.height/2 + 105, w: 250, h: 72 };
+}
+
+function drawTitle() {
+  drawBG(); updateDrawClouds();
+
+  const cw = Math.min(560, canvas.width - 40), ch = 400;
+  const cx = canvas.width/2 - cw/2, cy = canvas.height/2 - 225;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.88)'; rrect(cx, cy, cw, ch, 28); ctx.fill();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#FF6B35';
+  ctx.font = `${Math.min(50, cw * 0.105)}px "Fredoka One", cursive`;
+  ctx.textBaseline = 'top';
+  ctx.fillText('🌟 Catch the', canvas.width/2, cy + 28);
+
+  ctx.fillStyle = '#2AC564';
+  ctx.font = `${Math.min(46, cw * 0.096)}px "Fredoka One", cursive`;
+  ctx.fillText('Falling Fruits! 🌟', canvas.width/2, cy + 88);
+
+  ctx.font = '68px serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🍎  🍌  🍊', canvas.width/2, cy + 195);
+
+  ctx.fillStyle = '#555';
+  ctx.font = `${Math.min(21, cw * 0.044)}px "Fredoka One", cursive`;
+  ctx.fillText('Catch the good fruits • Dodge the rotten ones!', canvas.width/2, cy + 268);
+
+  ctx.fillStyle = '#888'; ctx.font = '17px "Fredoka One", cursive';
+  ctx.fillText('← → Arrow Keys  or  A / D  •  Tap buttons on mobile', canvas.width/2, cy + 310);
+
+  const pb = playBtnRect();
+  btn3d(pb.x, pb.y, pb.w, pb.h, 36, '#FF6B35', '▶  PLAY!');
+}
+
+// ── Game-over screen ─────────────────────────────────────────────────────────
+function replayBtnRect() {
+  return { x: canvas.width/2 - 148, y: canvas.height/2 + 68, w: 296, h: 70 };
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.52)'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const win = score > 15;
+  const cw = Math.min(470, canvas.width - 40), ch = 310;
+  const cx = canvas.width/2 - cw/2, cy = canvas.height/2 - 175;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.97)'; rrect(cx, cy, cw, ch, 28); ctx.fill();
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillStyle = win ? '#2AC564' : '#E74C3C';
+  ctx.font = '50px "Fredoka One", cursive';
+  ctx.fillText(win ? '🎉 Amazing Job!' : '💔 Game Over!', canvas.width/2, cy + 30);
+
+  ctx.fillStyle = '#333'; ctx.font = '40px "Fredoka One", cursive';
+  ctx.fillText(`Score: ⭐ ${score}`, canvas.width/2, cy + 105);
+
+  ctx.fillStyle = '#777'; ctx.font = '21px "Fredoka One", cursive';
+  ctx.fillText(win ? "You're a fruit champion! 🏆" : "Try again, you can do it! 💪", canvas.width/2, cy + 165);
+
+  const rb = replayBtnRect();
+  btn3d(rb.x, rb.y, rb.w, rb.h, 35, '#3498DB', '🔄 Play Again!');
+}
+
+// ── Input ────────────────────────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if ((e.key === 'Enter' || e.key === ' ') && state !== S.PLAY) beginGame();
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+canvas.addEventListener('pointerdown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * canvas.width  / rect.width;
+  const my = (e.clientY - rect.top)  * canvas.height / rect.height;
+
+  if (state === S.TITLE) {
+    const p = playBtnRect();
+    if (mx >= p.x && mx <= p.x + p.w && my >= p.y && my <= p.y + p.h) beginGame();
+  } else if (state === S.OVER) {
+    const p = replayBtnRect();
+    if (mx >= p.x && mx <= p.x + p.w && my >= p.y && my <= p.y + p.h) beginGame();
+  }
+});
+
+// Mobile L/R touch buttons
+function setupBtn(id, prop) {
+  const el = document.getElementById(id);
+  const on  = e => { e.preventDefault(); basket[prop] = true;  };
+  const off = e => { e.preventDefault(); basket[prop] = false; };
+  el.addEventListener('touchstart',  on,  { passive: false });
+  el.addEventListener('touchend',    off, { passive: false });
+  el.addEventListener('touchcancel', off, { passive: false });
+  el.addEventListener('mousedown',   on);
+  el.addEventListener('mouseup',     off);
+  el.addEventListener('mouseleave',  off);
+}
+setupBtn('bL', 'left');
+setupBtn('bR', 'right');
+
+// ── Game logic ───────────────────────────────────────────────────────────────
+function beginGame() {
+  getAC();           // unlock audio context on first user gesture
+  audioReady = true;
+  score = 0; lives = 3; frame = 0; shakeLeft = 0;
+  fruits = []; parts = [];
+  spawnCD = 55;
+  resetBasket();
+  stopMel();
+  state = S.PLAY;
+}
+
+function updatePlay() {
+  frame++;
+
+  // Move basket
+  const goL = keys['ArrowLeft']  || keys['a'] || keys['A'] || basket.left;
+  const goR = keys['ArrowRight'] || keys['d'] || keys['D'] || basket.right;
+  if (goL) basket.x -= basket.spd;
+  if (goR) basket.x += basket.spd;
+  basket.x = Math.max(0, Math.min(canvas.width - basket.w, basket.x));
+
+  // Spawn fruits on cooldown
+  if (--spawnCD <= 0) { spawnFruit(); spawnCD = spawnInterval(); }
+
+  // Update each fruit
+  for (let i = fruits.length - 1; i >= 0; i--) {
+    const f = fruits[i];
+    f.y     += f.spd;
+    f.angle += f.spin;
+    f.x     += Math.sin(frame * 0.038 + f.phase) * 0.45; // gentle side-sway
+
+    // Catch detection: fruit center within basket mouth
+    const inX = f.x + f.sz * 0.45 > basket.x       && f.x - f.sz * 0.45 < basket.x + basket.w;
+    const inY = f.y + f.sz * 0.5  > basket.y + 4   && f.y              < basket.y + basket.h;
+
+    if (inX && inY) {
+      fruits.splice(i, 1);
+      if (f.rotten) {
+        lives--;
+        shakeLeft = 18;
+        soundBoing();
+        if (lives <= 0) {
+          state = S.OVER;
+          if (score > 15) setTimeout(soundWin, 250);
+        }
+      } else {
+        score++;
+        burst(f.x, f.y);
+        soundCatch();
+      }
+      continue;
+    }
+
+    // Remove once off-screen (rotten off-screen = silently fine; good = no penalty, kid-friendly)
+    if (f.y - f.sz > canvas.height) fruits.splice(i, 1);
+  }
+}
+
+// ── Main game loop ────────────────────────────────────────────────────────────
+function loop() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (state === S.TITLE) {
+    drawTitle();
+    // Start melody only after first interaction so AudioContext is running
+    if (audioReady && !melTimer) startMel();
+
+  } else if (state === S.PLAY) {
+    updatePlay();
+    ctx.save();
+    // Screen shake: translate by a random offset that decays over 18 frames
+    if (shakeLeft > 0) {
+      const t = shakeLeft / 18;
+      ctx.translate((Math.random() - .5) * 14 * t, (Math.random() - .5) * 14 * t);
+      shakeLeft--;
+    }
+    drawBG(); updateDrawClouds(); drawFruits(); drawBasket(); updateDrawParts(); drawHUD();
+    ctx.restore();
+
+  } else { // S.OVER — frozen game behind semi-transparent overlay
+    ctx.save();
+    drawBG(); updateDrawClouds(); drawFruits(); drawBasket(); updateDrawParts(); drawHUD();
+    ctx.restore();
+    drawGameOver();
+    if (audioReady && !melTimer) startMel();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ── Go! ───────────────────────────────────────────────────────────────────────
+resetBasket();
+loop();
+</script>
+</body>
+</html>
